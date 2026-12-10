@@ -328,6 +328,7 @@
 
   async function sair(mensagem) {
     pararSaldo();
+    pararComunicacao();
     mensagemLogin = mensagem || '';
     dados = vazio();
     mesCalendario = null;   // o calendário volta ao mês atual no próximo acesso
@@ -346,6 +347,7 @@
       const s = await getDoc(doc(db, 'usuarios', user.uid));
       if (!s.exists()) return sair('Seu acesso não está ativo (não configurado ou excluído). Procure o Administrador.');
       perfil = { uid: user.uid, ...s.data() };
+      iniciarComunicacao();
       if (perfil.perfil === 'admin') { filtroSolicitacoes = 'todas'; ctxSol = CTX_ADMIN; return telaAdmin('solicitacoes', '', true); }
       if (ehPerfilPaioleiro(perfil)) { filtroSolicitacoes = 'recebidos'; ctxSol = CTX_PAIOLEIRO; return telaPaioleiro(); }
       if (perfil.perfil === 'responsavel' && perfil.modalidadeId) return telaResponsavel();
@@ -360,12 +362,16 @@
       <div><strong>PEDIDO</strong> <span class="sub">· ${esc(sub)}</span></div>
       <div class="topo-dir">
         <span>${esc(perfil.nome)}</span>
+        <button class="btn claro pequeno btn-com" id="btnCom" aria-label="Comunicação" title="Comunicação">💬<span class="txt"> Comunicação</span><span class="badge" id="badgeCom" hidden></span></button>
         ${comAtualizar ? '<button class="btn claro pequeno" id="btnAtualizar">Atualizar</button>' : ''}
         <button class="btn claro pequeno" id="btnSair">Sair</button>
       </div>
     </header>`;
   }
-  function ligarSair() { $('btnSair').onclick = () => sair(); }
+  function ligarSair() {
+    $('btnSair').onclick = () => sair();
+    if ($('btnCom')) { $('btnCom').onclick = () => telaComunicacao(); atualizarBadgeCom(); }
+  }
 
   function telaFalha(sub, e, tentarDeNovo) {
     app.innerHTML = cabecalho(sub) + `<main class="conteudo estreito"><section class="card">
@@ -375,6 +381,385 @@
     </section></main>`;
     ligarSair();
     $('btnTentar').onclick = tentarDeNovo;
+  }
+
+  /* ================= COMUNICAÇÃO INTERNA ================= */
+  // Coleção "conversas": um documento por comunicado ou conversa; as mensagens ficam em
+  // conversas/{id}/mensagens/{m1, m2, ...}.
+  //  - comunicado: do Administrador para vários usuários ("participantes"); aviso de mão única
+  //    (a resposta vira uma conversa particular com os Administradores).
+  //  - conversa: Administrador ↔ um usuário, ou usuário → Administradores (todos os Administradores leem).
+  // "lidoPor" { uid: horário } guarda até quando cada um leu. Cada pessoa conectada ouve só a
+  // própria lista de conversas; as mensagens só são lidas ao abrir uma conversa.
+  let ultimaAbaAdmin = 'solicitacoes';
+  const COM = { conversas: [], pronto: false, parar: null, pararMsgs: null, vistos: new Map(), tela: null, toastTimer: null };
+  const COM_MAX_ASSUNTO = 120, COM_MAX_TEXTO = 4000, COM_PREVIA = 140;
+  const meuNomeCom = () => (perfil && perfil.nome) || '';
+  const ehAdminCom = () => perfil && perfil.perfil === 'admin';
+  const NOME_PERFIL = p => p === 'admin' ? 'Administrador' : p === 'responsavel' ? 'Responsável' : 'Paioleiro';
+  const iniciais = { comunicado: '📣', conversa: '💬' };
+  const lidoEm = (c, uid) => ms((c.lidoPor || {})[uid]);
+  // Não lida para mim: a última mensagem não é minha e é posterior à minha leitura.
+  function naoLidaCom(c) {
+    if (!perfil || !c || c.ultimaPorUid === perfil.uid) return false;
+    if (ehAdminCom() && c.tipo === 'comunicado' && !(c.participantes || []).includes(perfil.uid)) return false;
+    return ms(c.ultimaEm) > lidoEm(c, perfil.uid);
+  }
+  const ordenarCom = l => l.slice().sort((a, b) => ms(b.ultimaEm) - ms(a.ultimaEm));
+  function iniciarComunicacao() {
+    pararComunicacao();
+    if (!perfil) return;
+    const alvo = ehAdminCom() ? collection(db, 'conversas') : query(collection(db, 'conversas'), where('participantes', 'array-contains', perfil.uid));
+    try {
+      COM.parar = onSnapshot(alvo, snap => {
+        const novas = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+        // Aviso discreto para mensagens que chegaram depois da primeira leitura.
+        if (COM.pronto) {
+          const chegou = novas.filter(c => naoLidaCom(c) && ms(c.ultimaEm) > (COM.vistos.get(c.id) || 0))
+            .filter(c => !(COM.tela && COM.tela.aberta === c.id));
+          if (chegou.length) avisarNovaMensagem(ordenarCom(chegou)[0]);
+        }
+        COM.vistos = new Map(novas.map(c => [c.id, ms(c.ultimaEm)]));
+        COM.conversas = novas; COM.pronto = true;
+        atualizarBadgeCom();
+        if (COM.tela && $('comCentral')) desenharCentral();
+      }, () => { COM.pronto = true; });
+    } catch (e) { COM.parar = null; }
+  }
+  function pararComunicacao() {
+    if (COM.parar) { try { COM.parar(); } catch (e) { /* já parado */ } }
+    if (COM.pararMsgs) { try { COM.pararMsgs(); } catch (e) { /* já parado */ } }
+    COM.parar = null; COM.pararMsgs = null; COM.conversas = []; COM.pronto = false; COM.vistos = new Map(); COM.tela = null;
+    $('toastCom')?.remove();
+  }
+  function atualizarBadgeCom() {
+    const b = $('badgeCom'); if (!b) return;
+    const n = COM.conversas.filter(naoLidaCom).length;
+    b.hidden = !n; b.textContent = n > 99 ? '99+' : String(n);
+    $('btnCom')?.setAttribute('aria-label', n ? `Comunicação: ${n} não lida${n > 1 ? 's' : ''}` : 'Comunicação');
+  }
+  function avisarNovaMensagem(c) {
+    $('toastCom')?.remove(); clearTimeout(COM.toastTimer);
+    const de = c.ultimaPorNome || 'Administradores';
+    document.body.insertAdjacentHTML('beforeend', `<div class="toast-com" id="toastCom" role="status" aria-live="polite">💬
+      <button class="toast-corpo" id="toastAbrir"><strong>${c.tipo === 'comunicado' ? 'Novo comunicado' : 'Nova mensagem'} de ${esc(de)}</strong>${esc(c.assunto || '')}${c.ultimaTexto ? ' — ' + esc(c.ultimaTexto) : ''}</button>
+      <button class="x" id="toastFechar" aria-label="Fechar aviso">×</button></div>`);
+    $('toastFechar').onclick = () => $('toastCom')?.remove();
+    $('toastAbrir').onclick = () => { $('toastCom')?.remove(); telaComunicacao({ abrir: c.id }); };
+    COM.toastTimer = setTimeout(() => $('toastCom')?.remove(), 8000);
+  }
+  function voltarDaComunicacao() {
+    if (COM.pararMsgs) { COM.pararMsgs(); COM.pararMsgs = null; }
+    COM.tela = null;
+    if (ehAdminCom()) return telaAdmin(ultimaAbaAdmin || 'solicitacoes');
+    if (ehPerfilPaioleiro(perfil)) return telaPaioleiro();
+    return telaResponsavel();
+  }
+  // Nome e detalhe de um usuário (só o Administrador tem a lista de usuários).
+  function quemCom(uid) {
+    const u = (dados.usuarios || []).find(x => x.id === uid);
+    if (!u) return { nome: uid === perfil.uid ? meuNomeCom() : '—', det: '' };
+    return { nome: u.nome || '—', det: u.perfil === 'responsavel' ? nomeSetor(u.modalidadeId) : NOME_PERFIL(u.perfil) };
+  }
+  // Rótulo de quem está do "outro lado" da conversa, para a lista.
+  function rotuloCom(c) {
+    if (c.tipo === 'comunicado') return `${c.criadoPorNome || '—'} · Administrador`;
+    if (ehAdminCom()) { const q = quemCom(c.usuario); return `${c.usuarioNome || q.nome}${q.det ? ' · ' + q.det : ''}`; }
+    return 'Administradores';
+  }
+  function telaComunicacao(op = {}) {
+    if (COM.pararMsgs) { COM.pararMsgs(); COM.pararMsgs = null; }
+    COM.tela = { aba: op.aba || (COM.tela && COM.tela.aba) || 'entrada', vista: 'lista', aberta: null, msgs: [], form: null };
+    app.innerHTML = cabecalho('Comunicação') + `<main class="conteudo com-pagina"><div id="comCentral"></div></main>`;
+    ligarSair();
+    if (op.abrir) return abrirConversaCom(op.abrir);
+    desenharCentral();
+  }
+  function listaDaAba(aba) {
+    const meu = perfil.uid;
+    const visiveis = COM.conversas.filter(c => !(ehAdminCom() && c.tipo === 'comunicado' && c.criadoPorUid !== meu && !(c.participantes || []).includes(meu)) || aba === 'comunicados');
+    const f = {
+      entrada: c => c.criadoPorUid !== meu || c.ultimaPorUid !== meu,
+      enviadas: c => c.criadoPorUid === meu || c.ultimaPorUid === meu,
+      comunicados: c => c.tipo === 'comunicado',
+      conversas: c => c.tipo === 'conversa'
+    }[aba];
+    return ordenarCom((aba === 'comunicados' ? COM.conversas : visiveis).filter(f));
+  }
+  function desenharCentral(msgTopo) {
+    const el = $('comCentral'); if (!el || !COM.tela) return;
+    const t = COM.tela;
+    if (t.vista === 'conversa') return desenharConversaCom();
+    if (t.vista === 'comunicado' || t.vista === 'mensagem') return;   // formulário aberto: não redesenha
+    const abas = [['entrada', 'Caixa de entrada'], ['enviadas', 'Enviadas'], ['comunicados', 'Comunicados'], ['conversas', 'Conversas']];
+    const l = listaDaAba(t.aba);
+    const naoLidasDe = a => listaDaAba(a).filter(naoLidaCom).length;
+    el.innerHTML = `${msgTopo ? `<div class="aviso">${esc(msgTopo)}</div>` : ''}<section class="card">
+      <div class="com-topo"><h2>💬 Comunicação</h2>
+        <div class="acoes" style="margin:0">${ehAdminCom()
+          ? '<button class="btn primario" id="btnNovoComunicado">+ ENVIAR COMUNICADO</button><button class="btn secundario" id="btnNovaMensagem">+ NOVA MENSAGEM</button>'
+          : '<button class="btn primario" id="btnNovaMensagem">+ MENSAGEM AOS ADMINISTRADORES</button>'}
+          <button class="btn secundario" id="btnVoltarCom">← Voltar</button></div></div>
+      <div class="com-abas" role="tablist">${abas.map(([k, n]) => { const q = naoLidasDe(k); return `<button role="tab" data-com-aba="${k}" class="${k === t.aba ? 'ativa' : ''}" aria-selected="${k === t.aba}">${n}${q ? `<span class="n">${q}</span>` : ''}</button>`; }).join('')}</div>
+      ${!COM.pronto ? '<p class="muted">Carregando mensagens…</p>' : l.length ? `<ul class="com-lista">${l.map(c => {
+        const nova = naoLidaCom(c);
+        const quem = c.ultimaPorUid === perfil.uid ? 'Você' : (c.ultimaPorNome || '—');
+        return `<li><button class="com-item ${nova ? 'nova' : ''}" data-com-abrir="${c.id}">
+          <span class="ico" aria-hidden="true">${iniciais[c.tipo] || '💬'}</span>
+          <span class="com-meio"><span class="selo-tipo ${c.tipo}">${c.tipo === 'comunicado' ? 'COMUNICADO' : 'MENSAGEM'}</span><span class="quem">${esc(rotuloCom(c))}</span>
+            <span class="assunto">${esc(c.assunto || '(sem assunto)')}</span></span>
+          <span class="quando">${nova ? '<span class="sr">Não lida. </span>' : ''}${esc(fmtDataHoraCurta(c.ultimaEm))}</span>
+          <span class="previa">${esc(quem)}: ${esc(c.ultimaTexto || '')}</span></button></li>`;
+      }).join('')}</ul>` : `<p class="muted">${{ entrada: 'Nenhuma mensagem recebida.', enviadas: 'Nenhuma mensagem enviada.', comunicados: 'Nenhum comunicado.', conversas: 'Nenhuma conversa.' }[t.aba]}</p>`}
+    </section>`;
+    $('btnVoltarCom').onclick = voltarDaComunicacao;
+    el.querySelectorAll('[data-com-aba]').forEach(b => b.onclick = () => { t.aba = b.dataset.comAba; desenharCentral(); });
+    el.querySelectorAll('[data-com-abrir]').forEach(b => b.onclick = () => abrirConversaCom(b.dataset.comAbrir));
+    if ($('btnNovoComunicado')) $('btnNovoComunicado').onclick = () => formularioCom('comunicado');
+    $('btnNovaMensagem').onclick = () => formularioCom('mensagem');
+  }
+  const fmtDataHoraCurta = v => {
+    const m = ms(v); if (!m) return '';
+    const d = new Date(m - 3 * 3600 * 1000);   // horário de Brasília
+    const p = n => String(n).padStart(2, '0');
+    const hojeBr = hojeISO(), dt = `${d.getUTCFullYear()}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())}`;
+    return (dt === hojeBr ? 'hoje' : `${p(d.getUTCDate())}/${p(d.getUTCMonth() + 1)}`) + ` ${p(d.getUTCHours())}:${p(d.getUTCMinutes())}`;
+  };
+
+  // ---------- Abrir comunicado ou conversa ----------
+  function abrirConversaCom(id) {
+    if (!COM.tela) COM.tela = { aba: 'entrada', vista: 'lista', aberta: null, msgs: [], form: null };
+    const t = COM.tela;
+    if (COM.pararMsgs) { COM.pararMsgs(); COM.pararMsgs = null; }
+    t.vista = 'conversa'; t.aberta = id; t.msgs = []; t.carregando = true;
+    desenharConversaCom();
+    try {
+      COM.pararMsgs = onSnapshot(collection(db, 'conversas', id, 'mensagens'), snap => {
+        t.msgs = snap.docs.map(d => ({ id: d.id, ...d.data() })).sort((a, b) => (+a.id.slice(1)) - (+b.id.slice(1)));
+        t.carregando = false;
+        desenharConversaCom();
+      }, e => { t.carregando = false; t.erroMsgs = msgErro(e); desenharConversaCom(); });
+    } catch (e) { t.carregando = false; t.erroMsgs = msgErro(e); desenharConversaCom(); }
+  }
+  // Marca como lida (só grava quando há algo não lido).
+  function marcarLidaCom(c) {
+    if (!c || !naoLidaCom(c)) return;
+    if (!ehAdminCom() && !(c.participantes || []).includes(perfil.uid)) return;
+    if (ehAdminCom() && c.tipo === 'comunicado' && !(c.participantes || []).includes(perfil.uid)) return;
+    if (c._marcando) return; c._marcando = true;
+    updateDoc(doc(db, 'conversas', c.id), { ['lidoPor.' + perfil.uid]: serverTimestamp() }).catch(() => { c._marcando = false; });
+  }
+  function desenharConversaCom() {
+    const el = $('comCentral'); const t = COM.tela; if (!el || !t || t.vista !== 'conversa') return;
+    const c = COM.conversas.find(x => x.id === t.aberta);
+    if (!c) { el.innerHTML = `<section class="card"><p class="muted">${COM.pronto ? 'Mensagem não encontrada.' : 'Carregando…'}</p><button class="btn secundario" id="btnVoltarLista">← Voltar</button></section>`; $('btnVoltarLista').onclick = () => { t.vista = 'lista'; if (COM.pararMsgs) { COM.pararMsgs(); COM.pararMsgs = null; } desenharCentral(); }; return; }
+    if (!t.carregando) marcarLidaCom(c);
+    const rascunho = $('comResposta') ? $('comResposta').value : (t.rascunho || '');
+    const outros = uid => Object.entries(c.lidoPor || {}).filter(([u]) => u !== uid);
+    // Lida: alguém do outro lado leu depois da mensagem.
+    const lidaPorOutro = m => {
+      if (c.tipo === 'comunicado') return null;
+      const ehMinhaLado = m.autorPerfil === 'admin' ? (u => (dados.usuarios || []).find(x => x.id === u)?.perfil === 'admin' || u !== c.usuario) : (u => u === c.usuario);
+      return outros(m.autorUid).some(([u, v]) => !ehMinhaLado(u) && ms(v) >= ms(m.em));
+    };
+    let blocoTopo = '';
+    if (c.tipo === 'comunicado' && ehAdminCom()) {
+      const dest = (c.participantes || []).filter(u => u !== c.criadoPorUid);
+      const leram = dest.filter(u => lidoEm(c, u) >= ms(c.ultimaEm));
+      blocoTopo = `<details class="leitura"><summary>Lido por <strong>${leram.length} de ${dest.length}</strong> destinatário${dest.length === 1 ? '' : 's'}</summary>
+        <ul>${dest.map(u => { const q = quemCom(u); return `<li>${esc(q.nome)}${q.det ? ` <span class="muted">(${esc(q.det)})</span>` : ''} — ${lidoEm(c, u) >= ms(c.ultimaEm) ? `<span class="lida">Lido ${esc(fmtDataHoraCurta((c.lidoPor || {})[u]))}</span>` : '<span class="nao-lida">Não lido</span>'}</li>`; }).join('')}</ul></details>`;
+    }
+    const partes = c.tipo === 'comunicado'
+      ? `De ${esc(c.criadoPorNome || '—')} (Administrador) · ${esc(publicoTexto(c))}`
+      : ehAdminCom() ? `${esc(rotuloCom(c))} ↔ Administradores` : 'Você ↔ Administradores';
+    let ultimoDia = '';
+    const bolhas = t.msgs.map(m => {
+      const minha = m.autorUid === perfil.uid;
+      const dia = fmtDataSemanaMs(m.em);
+      const sep = dia && dia !== ultimoDia ? `<span class="dia-sep">${esc(dia)}</span>` : '';
+      ultimoDia = dia || ultimoDia;
+      const lida = minha ? lidaPorOutro(m) : null;
+      return `${sep}<div class="bolha ${minha ? 'minha' : 'outro'} ${c.tipo === 'comunicado' ? 'bolha-comunicado' : ''}">
+        <div class="meta">${minha ? 'Você' : esc(m.autorNome || '—') + ' · ' + NOME_PERFIL(m.autorPerfil)}</div>${esc(m.texto || '').replace(/\n/g, '<br>')}
+        <div class="hora">${esc(horaBr(m.em))}${lida === null ? '' : lida ? ' · <span class="st-lida">✓✓ Lida</span>' : ' · <span class="st-enviada">✓ Enviada</span>'}</div></div>`;
+    }).join('');
+    const podeResponderAqui = c.tipo === 'conversa';
+    el.innerHTML = `<section class="card conversa-card">
+      <button class="btn secundario pequeno" id="btnVoltarLista" style="margin-bottom:.6rem">← Voltar</button>
+      <div class="conv-cab"><span class="selo-tipo ${c.tipo}">${c.tipo === 'comunicado' ? 'COMUNICADO' : 'MENSAGEM'}</span>
+        <div class="assunto">${esc(c.assunto || '(sem assunto)')}</div>
+        <div class="part">${partes} · ${c.tipo === 'comunicado' ? 'enviado' : 'iniciada'} em ${esc(fmtDataHora(c.criadoEm))}</div></div>
+      ${blocoTopo}
+      <div class="bolhas" id="comBolhas" aria-live="polite">${t.carregando ? '<p class="muted">Carregando…</p>' : t.erroMsgs ? `<div class="erro">${esc(t.erroMsgs)}</div>` : bolhas}</div>
+      ${podeResponderAqui ? `<form class="responder" id="fResponder" novalidate>
+          <textarea id="comResposta" maxlength="${COM_MAX_TEXTO}" placeholder="Escreva sua resposta…" aria-label="Resposta" rows="2"></textarea>
+          <button class="btn primario" id="btnResponder" type="submit">ENVIAR</button></form><div class="erro" id="erroResposta"></div>`
+        : !ehAdminCom() ? `<div class="acoes"><button class="btn primario" id="btnResponderComunicado">Responder aos Administradores (mensagem particular)</button></div>
+          <p class="small muted">A resposta a um comunicado é enviada em particular aos Administradores; os outros destinatários não a veem.</p>` : ''}
+    </section>`;
+    $('btnVoltarLista').onclick = () => { if (COM.pararMsgs) { COM.pararMsgs(); COM.pararMsgs = null; } t.vista = 'lista'; t.aberta = null; t.rascunho = ''; desenharCentral(); };
+    if ($('comResposta')) {
+      $('comResposta').value = rascunho;
+      $('comResposta').oninput = () => { t.rascunho = $('comResposta').value; };
+      $('fResponder').onsubmit = e => { e.preventDefault(); responderCom(c); };
+    }
+    if ($('btnResponderComunicado')) $('btnResponderComunicado').onclick = () => formularioCom('mensagem', { assunto: ('Re: ' + (c.assunto || '')).slice(0, COM_MAX_ASSUNTO), respostaDe: c.id });
+    const b = $('comBolhas'); if (b) b.scrollTop = b.scrollHeight;
+  }
+  const horaBr = v => { const m = ms(v); if (!m) return ''; const d = new Date(m - 3 * 3600 * 1000); return `${String(d.getUTCHours()).padStart(2, '0')}:${String(d.getUTCMinutes()).padStart(2, '0')}`; };
+  const fmtDataSemanaMs = v => { const m = ms(v); if (!m) return ''; const d = new Date(m - 3 * 3600 * 1000); const p = n => String(n).padStart(2, '0'); return fmtDataSemana(`${d.getUTCFullYear()}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())}`); };
+  const publicoTexto = c => ({ todos: 'para todos os usuários', responsaveis: 'para todos os Responsáveis', paioleiros: 'para todos os Paioleiros', selecionados: 'para usuários selecionados' }[c.publico] || '');
+  const previaTexto = t => t.replace(/\s+/g, ' ').trim().slice(0, COM_PREVIA);
+
+  // Nova mensagem numa conversa existente: mensagem + atualização da conversa no mesmo lote.
+  async function responderCom(c) {
+    const txt = ($('comResposta').value || '').trim();
+    const erro = m => { $('erroResposta').textContent = m; };
+    if (!txt) return erro('Escreva a mensagem.');
+    if (txt.length > COM_MAX_TEXTO) return erro(`A mensagem pode ter no máximo ${COM_MAX_TEXTO} caracteres.`);
+    await comBotao($('btnResponder'), async () => {
+      try {
+        const atual = await getDoc(doc(db, 'conversas', c.id));
+        const n = ((atual.exists() && atual.data().qtdMensagens) || 0) + 1, mid = 'm' + n;
+        const b = writeBatch(db);
+        b.set(doc(db, 'conversas', c.id, 'mensagens', mid), { autorUid: perfil.uid, autorNome: meuNomeCom(), autorPerfil: perfil.perfil, texto: txt, em: serverTimestamp() });
+        b.update(doc(db, 'conversas', c.id), {
+          ultimaEm: serverTimestamp(), ultimaPorUid: perfil.uid, ultimaPorNome: meuNomeCom(), ultimaTexto: previaTexto(txt),
+          ultimaMsgId: mid, qtdMensagens: n, ['lidoPor.' + perfil.uid]: serverTimestamp()
+        });
+        await b.commit();
+        COM.tela.rascunho = '';
+        if ($('comResposta')) $('comResposta').value = '';
+      } catch (e) { erro('Não foi possível enviar: ' + msgErro(e)); }
+    });
+  }
+
+  // ---------- Formulários: comunicado (Administrador) e nova mensagem ----------
+  function formularioCom(tipo, pre = {}) {
+    const t = COM.tela; if (COM.pararMsgs) { COM.pararMsgs(); COM.pararMsgs = null; }
+    t.vista = tipo; t.aberta = null;
+    t.form = { publico: 'todos', selecionados: new Set(), assunto: pre.assunto || '', texto: '', para: '', respostaDe: pre.respostaDe || null, ...(t.formAnterior && t.formAnterior.tipo === tipo ? t.formAnterior : {}) };
+    t.formAnterior = null;
+    desenharFormularioCom(tipo);
+  }
+  const usuariosCom = () => (dados.usuarios || []).filter(u => u.id !== perfil.uid && ['admin', 'responsavel', 'paioleiro', 'catanheiro'].includes(u.perfil))
+    .sort((a, b) => (a.perfil === 'responsavel' ? 0 : a.perfil === 'admin' ? 2 : 1) - (b.perfil === 'responsavel' ? 0 : b.perfil === 'admin' ? 2 : 1) || ordemNatural(a.nome || '', b.nome || ''));
+  const ehPaioleiroU = u => u.perfil === 'paioleiro' || u.perfil === 'catanheiro';
+  function destinatariosCom(f) {
+    const us = usuariosCom();
+    if (f.publico === 'todos') return us;
+    if (f.publico === 'responsaveis') return us.filter(u => u.perfil === 'responsavel');
+    if (f.publico === 'paioleiros') return us.filter(ehPaioleiroU);
+    return us.filter(u => f.selecionados.has(u.id));
+  }
+  function desenharFormularioCom(tipo) {
+    const el = $('comCentral'), t = COM.tela, f = t.form;
+    const us = usuariosCom();
+    const guardar = () => {
+      if ($('comAssunto')) f.assunto = $('comAssunto').value;
+      if ($('comTexto')) f.texto = $('comTexto').value;
+      if ($('comPara')) f.para = $('comPara').value;
+    };
+    if (tipo === 'comunicado') {
+      const dest = destinatariosCom(f);
+      const cont = { todos: us.length, responsaveis: us.filter(u => u.perfil === 'responsavel').length, paioleiros: us.filter(ehPaioleiroU).length };
+      el.innerHTML = `<section class="card"><h2>📣 Enviar comunicado</h2>
+        <form id="fCom" novalidate>
+          <label>Assunto<input id="comAssunto" maxlength="${COM_MAX_ASSUNTO}" value="${esc(f.assunto)}" autocomplete="off"></label>
+          <div class="rotulo-campo">Destinatários</div>
+          <div class="opcoes-pub" role="radiogroup" aria-label="Destinatários">
+            ${[['todos', 'Todos os usuários', cont.todos], ['responsaveis', 'Todos os Responsáveis', cont.responsaveis], ['paioleiros', 'Todos os Paioleiros', cont.paioleiros], ['selecionados', 'Selecionar usuários', f.selecionados.size ? `${f.selecionados.size} selecionado${f.selecionados.size > 1 ? 's' : ''}` : '']]
+              .map(([k, n, q]) => `<label class="${f.publico === k ? 'marcada' : ''}"><input type="radio" name="comPublico" value="${k}" ${f.publico === k ? 'checked' : ''}> ${n} <span class="qtd">${q}</span></label>`).join('')}
+          </div>
+          ${f.publico === 'selecionados' ? `<div class="resumo-env">${f.selecionados.size ? `<strong>${f.selecionados.size} selecionado${f.selecionados.size > 1 ? 's' : ''}:</strong> ${esc(dest.map(u => `${u.nome} (${quemCom(u.id).det})`).join(', '))} · ` : 'Nenhum usuário selecionado. '}<button type="button" class="link" id="btnEscolherDest">${f.selecionados.size ? 'alterar' : 'escolher usuários'}</button></div>` : ''}
+          <label>Mensagem<textarea class="msg" id="comTexto" maxlength="${COM_MAX_TEXTO}" rows="6">${esc(f.texto)}</textarea></label>
+          <div class="resumo-env">Será enviado para <strong>${dest.length ? plural(dest.length, 'usuário', 'usuários') : 'ninguém (escolha os destinatários)'}</strong>. Cada destinatário vê o comunicado na aba “Comunicados”; respostas chegam aos Administradores como mensagem particular.</div>
+          <div class="erro" id="erroCom"></div>
+          <div class="acoes"><button class="btn primario" type="submit" id="btnEnviarCom">ENVIAR COMUNICADO</button><button class="btn secundario" type="button" id="btnCancelarCom">CANCELAR</button></div>
+        </form></section>`;
+      el.querySelectorAll('[name=comPublico]').forEach(r => r.onchange = () => { guardar(); f.publico = r.value; if (f.publico === 'selecionados' && !f.selecionados.size) return selecaoDestinatarios(); desenharFormularioCom(tipo); });
+      if ($('btnEscolherDest')) $('btnEscolherDest').onclick = () => { guardar(); selecaoDestinatarios(); };
+    } else {
+      const paraAdmin = !ehAdminCom();
+      el.innerHTML = `<section class="card"><h2>✉ ${paraAdmin ? 'Mensagem aos Administradores' : 'Nova mensagem'}</h2>
+        <form id="fCom" novalidate>
+          ${paraAdmin ? '<p class="small muted" style="margin-top:-.3rem">A mensagem é enviada a todos os Administradores; qualquer um deles pode responder.</p>'
+            : `<label>Para<select id="comPara"><option value="">Selecione o usuário</option>${us.map(u => `<option value="${u.id}" ${f.para === u.id ? 'selected' : ''}>${esc(u.nome)} — ${esc(quemCom(u.id).det)}</option>`).join('')}</select></label>`}
+          <label>Assunto<input id="comAssunto" maxlength="${COM_MAX_ASSUNTO}" value="${esc(f.assunto)}" autocomplete="off"></label>
+          <label>Mensagem<textarea class="msg" id="comTexto" maxlength="${COM_MAX_TEXTO}" rows="6">${esc(f.texto)}</textarea></label>
+          <div class="erro" id="erroCom"></div>
+          <div class="acoes"><button class="btn primario" type="submit" id="btnEnviarCom">ENVIAR MENSAGEM</button><button class="btn secundario" type="button" id="btnCancelarCom">CANCELAR</button></div>
+        </form></section>`;
+    }
+    $('btnCancelarCom').onclick = () => { t.vista = 'lista'; t.form = null; desenharCentral(); };
+    $('fCom').onsubmit = e => { e.preventDefault(); guardar(); enviarNovoCom(tipo); };
+  }
+  function selecaoDestinatarios() {
+    const el = $('comCentral'), t = COM.tela, f = t.form;
+    const marcados = new Set(f.selecionados);
+    let filtro = 'todos', busca = '';
+    const grupos = [['responsavel', 'Responsáveis pelos setores'], ['paioleiro', 'Paioleiros'], ['admin', 'Administradores']];
+    const grupoDe = u => ehPaioleiroU(u) ? 'paioleiro' : u.perfil;
+    function desenhar() {
+      const us = usuariosCom().filter(u => (filtro === 'todos' || grupoDe(u) === filtro) && (!busca || normBusca(`${u.nome} ${quemCom(u.id).det} ${u.email || ''}`).includes(busca)));
+      el.innerHTML = `<section class="card"><h2>👥 Selecionar destinatários</h2>
+        <div class="sel-topo"><input type="search" id="selBusca" placeholder="🔎 Buscar por nome ou setor" value="${esc(busca)}" aria-label="Buscar usuário">
+          <div class="chips">${[['todos', 'Todos'], ['responsavel', 'Responsáveis'], ['paioleiro', 'Paioleiros'], ['admin', 'Administradores']].map(([k, n]) => `<button type="button" class="chip ${filtro === k ? 'ativa' : ''}" data-sel-filtro="${k}">${n}</button>`).join('')}</div></div>
+        <div class="small muted sel-cont"><strong id="selQtd">${plural(marcados.size, 'selecionado', 'selecionados')}</strong> · <button type="button" class="link" id="selTodos">marcar todos os exibidos</button> · <button type="button" class="link" id="selLimpar">limpar</button></div>
+        ${grupos.map(([g, titulo]) => { const l = us.filter(u => grupoDe(u) === g); return l.length ? `<div class="sel-grupo">${titulo}</div>${l.map(u => `<label class="sel-usu ${marcados.has(u.id) ? 'marcada' : ''}"><input type="checkbox" data-sel-usu="${u.id}" ${marcados.has(u.id) ? 'checked' : ''}><span><strong>${esc(u.nome)}</strong><span class="det">${esc(quemCom(u.id).det)}${u.email ? ' · ' + esc(u.email) : ''}</span></span></label>`).join('')}` : ''; }).join('') || '<p class="muted">Nenhum usuário encontrado.</p>'}
+        <div class="acoes"><button type="button" class="btn primario" id="selConfirmar">CONFIRMAR (${marcados.size})</button><button type="button" class="btn secundario" id="selCancelar">CANCELAR</button></div></section>`;
+      $('selBusca').oninput = () => { busca = normBusca($('selBusca').value.trim()); const pos = $('selBusca').selectionStart; desenhar(); $('selBusca').focus(); try { $('selBusca').setSelectionRange(pos, pos); } catch (e) { /* ok */ } };
+      el.querySelectorAll('[data-sel-filtro]').forEach(b => b.onclick = () => { filtro = b.dataset.selFiltro; desenhar(); });
+      el.querySelectorAll('[data-sel-usu]').forEach(cb => cb.onchange = () => {
+        if (cb.checked) marcados.add(cb.dataset.selUsu); else marcados.delete(cb.dataset.selUsu);
+        cb.closest('.sel-usu').classList.toggle('marcada', cb.checked);
+        $('selQtd').textContent = plural(marcados.size, 'selecionado', 'selecionados'); $('selConfirmar').textContent = `CONFIRMAR (${marcados.size})`;
+      });
+      $('selTodos').onclick = () => { us.forEach(u => marcados.add(u.id)); desenhar(); };
+      $('selLimpar').onclick = () => { marcados.clear(); desenhar(); };
+      $('selConfirmar').onclick = () => { f.selecionados = marcados; f.publico = 'selecionados'; desenharFormularioCom('comunicado'); };
+      $('selCancelar').onclick = () => { if (!f.selecionados.size) f.publico = 'todos'; desenharFormularioCom('comunicado'); };
+    }
+    desenhar();
+  }
+  async function enviarNovoCom(tipo) {
+    const t = COM.tela, f = t.form;
+    const erro = m => { $('erroCom').textContent = m; };
+    const assunto = String(f.assunto || '').replace(/\s+/g, ' ').trim(), texto = String(f.texto || '').trim();
+    let participantes, publico, usuario = null, usuarioNome = null, tipoDoc;
+    if (tipo === 'comunicado') {
+      const dest = destinatariosCom(f);
+      if (!dest.length) return erro('Escolha pelo menos um destinatário.');
+      participantes = [perfil.uid, ...dest.map(u => u.id)]; publico = f.publico; tipoDoc = 'comunicado';
+    } else if (ehAdminCom()) {
+      const u = (dados.usuarios || []).find(x => x.id === f.para);
+      if (!u) return erro('Selecione o usuário que vai receber a mensagem.');
+      participantes = [perfil.uid, u.id]; publico = 'individual'; usuario = u.id; usuarioNome = u.nome || ''; tipoDoc = 'conversa';
+    } else {
+      participantes = [perfil.uid]; publico = 'admins'; usuario = perfil.uid; usuarioNome = meuNomeCom(); tipoDoc = 'conversa';
+    }
+    if (!assunto) return erro('Informe o assunto.');
+    if (assunto.length > COM_MAX_ASSUNTO) return erro(`O assunto pode ter no máximo ${COM_MAX_ASSUNTO} caracteres.`);
+    if (!texto) return erro('Escreva a mensagem.');
+    if (texto.length > COM_MAX_TEXTO) return erro(`A mensagem pode ter no máximo ${COM_MAX_TEXTO} caracteres.`);
+    if (participantes.length > 500) return erro('Selecione no máximo 500 destinatários por comunicado.');
+    await comBotao($('btnEnviarCom'), async () => {
+      const ref = doc(collection(db, 'conversas'));
+      try {
+        const b = writeBatch(db);
+        b.set(ref, {
+          tipo: tipoDoc, assunto, publico, participantes, usuario, usuarioNome, respostaDe: f.respostaDe || null,
+          criadoPorUid: perfil.uid, criadoPorNome: meuNomeCom(), criadoPorPerfil: perfil.perfil, criadoEm: serverTimestamp(),
+          ultimaEm: serverTimestamp(), ultimaPorUid: perfil.uid, ultimaPorNome: meuNomeCom(), ultimaTexto: previaTexto(texto),
+          ultimaMsgId: 'm1', qtdMensagens: 1, lidoPor: { [perfil.uid]: serverTimestamp() }
+        });
+        b.set(doc(db, 'conversas', ref.id, 'mensagens', 'm1'), { autorUid: perfil.uid, autorNome: meuNomeCom(), autorPerfil: perfil.perfil, texto, em: serverTimestamp() });
+        await b.commit();
+      } catch (e) { return erro('Não foi possível enviar: ' + msgErro(e)); }
+      t.form = null; t.vista = 'lista'; t.aba = 'enviadas';
+      desenharCentral(tipo === 'comunicado' ? `✅ Comunicado “${assunto}” enviado para ${plural(participantes.length - 1, 'usuário', 'usuários')}.`
+        : ehAdminCom() ? `✅ Mensagem enviada para ${usuarioNome}.` : '✅ Mensagem enviada aos Administradores.');
+    });
   }
 
   /* ---------- Login ---------- */
@@ -934,6 +1319,7 @@
 
   // Os dados são carregados ao entrar, ao clicar em "Atualizar" e após cada gravação.
   async function telaAdmin(aba, mensagem, recarregar) {
+    ultimaAbaAdmin = aba;
     if (recarregar) {
       app.innerHTML = CARREGANDO;
       try {
